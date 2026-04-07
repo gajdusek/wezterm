@@ -207,11 +207,21 @@ impl CopyAndPaste {
         // recorded against the *previous* payload — surfacing it on the next
         // paste would blame the user's fresh copy for an unrelated stale
         // failure.
-        let error_slot = match clipboard {
-            Clipboard::PrimarySelection => &wayland_state.last_primary_error,
-            _ => &wayland_state.last_clipboard_error,
-        };
-        lock_last_error(error_slot).take();
+        //
+        // We swap in a *fresh* `Arc<Mutex<None>>` rather than clearing the
+        // existing one so that a still-running writer from the previous
+        // payload (which captured the old Arc at spawn time) cannot deposit
+        // its failure into the new payload's slot. The stale writer ends up
+        // writing into an Arc nobody will ever read; `get_clipboard_data`
+        // reads whichever Arc is currently installed on `WaylandState`.
+        match clipboard {
+            Clipboard::PrimarySelection => {
+                wayland_state.last_primary_error = Arc::new(Mutex::new(None));
+            }
+            _ => {
+                wayland_state.last_clipboard_error = Arc::new(Mutex::new(None));
+            }
+        }
 
         let primary_selection = if let Clipboard::PrimarySelection = clipboard {
             wayland_state.primary_selection_device.as_ref()
