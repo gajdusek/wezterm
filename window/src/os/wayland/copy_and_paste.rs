@@ -70,24 +70,7 @@ impl CopyAndPaste {
             .map(|(_, text)| text.clone());
 
         if let Some(data) = data {
-            let (read_fd, write_fd) = nix::unistd::pipe2(OFlag::O_CLOEXEC)
-                .map_err(|e| anyhow!("failed to create pipe: {}", e))?;
-            let write_pipe = WritePipe::from(write_fd);
-            let read_pipe = ReadPipe::from(read_fd);
-            std::thread::Builder::new()
-                .name("wezterm-clipboard-write".to_string())
-                .spawn(move || {
-                    log::debug!("same-client clipboard write: {} bytes", data.len());
-                    if let Err(e) =
-                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            write_selection_to_pipe(write_pipe, &data);
-                        }))
-                    {
-                        log::error!("same-client clipboard write thread panicked: {:?}", e);
-                    }
-                })
-                .map_err(|e| anyhow::anyhow!("failed to spawn clipboard write thread: {}", e))?;
-            return Ok(read_pipe);
+            return serve_same_client("clipboard", data);
         }
 
         bail!(
@@ -153,10 +136,48 @@ impl WaylandState {
     }
 }
 
-pub(super) fn write_selection_to_pipe(fd: WritePipe, text: &str) {
-    if let Err(e) = write_pipe_with_timeout(fd, text.as_bytes()) {
-        log::error!("while sending selection data to pipe: {}", e);
-    }
+fn write_selection_to_pipe(fd: WritePipe, text: &str) -> anyhow::Result<()> {
+    write_pipe_with_timeout(fd, text.as_bytes())
+}
+
+/// Spawn a background thread that writes `data` into `pipe` using
+/// `write_selection_to_pipe`. Wrapped in `catch_unwind` so a panic in the
+/// writer does not abort the process; any panic or error is logged with
+/// `label` for context. Returns the spawn error if thread creation fails so
+/// the caller can decide whether to propagate or only log.
+pub(super) fn spawn_clipboard_writer(
+    label: &'static str,
+    pipe: WritePipe,
+    data: String,
+) -> std::io::Result<()> {
+    std::thread::Builder::new()
+        .name("wezterm-clipboard-write".to_string())
+        .spawn(move || {
+            log::debug!("{} write: {} bytes", label, data.len());
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                write_selection_to_pipe(pipe, &data)
+            })) {
+                Err(e) => log::error!("{} write thread panicked: {:?}", label, e),
+                Ok(Err(e)) => log::error!(
+                    "{} write failed: {} — paste will receive empty/partial data",
+                    label, e
+                ),
+                Ok(Ok(())) => {}
+            }
+        })
+        .map(|_| ())
+}
+
+/// Serve `data` to a same-client paste: create a pipe, hand the read end to
+/// the caller, and spawn a background writer for the write end.
+fn serve_same_client(label: &'static str, data: String) -> anyhow::Result<ReadPipe> {
+    let (read_fd, write_fd) = nix::unistd::pipe2(OFlag::O_CLOEXEC)
+        .map_err(|e| anyhow!("failed to create pipe: {}", e))?;
+    let write_pipe = WritePipe::from(write_fd);
+    let read_pipe = ReadPipe::from(read_fd);
+    spawn_clipboard_writer(label, write_pipe, data)
+        .map_err(|e| anyhow!("failed to spawn clipboard write thread: {}", e))?;
+    Ok(read_pipe)
 }
 
 fn write_pipe_with_timeout(mut file: WritePipe, data: &[u8]) -> anyhow::Result<()> {
@@ -241,7 +262,13 @@ impl PrimarySelectionSourceHandler for WaylandState {
             if ps_source.inner() != source {
                 return;
             }
-            write_selection_to_pipe(write_pipe, data);
+            if let Err(e) = spawn_clipboard_writer("primary selection", write_pipe, data.clone()) {
+                log::error!(
+                    "failed to spawn clipboard write thread: {} \
+                     — paste will receive empty/partial data",
+                    e
+                );
+            }
         }
     }
 

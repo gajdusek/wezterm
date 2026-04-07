@@ -11,7 +11,7 @@ use crate::wayland::drag_and_drop::SurfaceAndOffer;
 use crate::wayland::pointer::PointerUserData;
 use crate::wayland::SurfaceUserData;
 
-use super::copy_and_paste::write_selection_to_pipe;
+use super::copy_and_paste::spawn_clipboard_writer;
 use super::drag_and_drop::{DragAndDrop, SurfaceAndPipe};
 use super::state::WaylandState;
 
@@ -221,7 +221,13 @@ impl DataSourceHandler for WaylandState {
             if cp_source.inner() != source {
                 return;
             }
-            write_selection_to_pipe(fd, data);
+            if let Err(e) = spawn_clipboard_writer("clipboard", fd, data.clone()) {
+                log::error!(
+                    "failed to spawn clipboard write thread: {} \
+                     — paste will receive empty/partial data",
+                    e
+                );
+            }
         }
     }
 
