@@ -51,15 +51,8 @@ impl CopyAndPaste {
     pub(super) fn get_clipboard_data(&mut self, clipboard: Clipboard) -> anyhow::Result<ReadPipe> {
         let conn = crate::Connection::get().unwrap().wayland();
 
-        // Snapshot the per-kind error slot up front (cloning the Arc is cheap)
-        // so we can both check it now and, on the same-client path, hand it to
-        // the writer thread without holding any wayland_state borrow later.
-        //
-        // The slot lives on `WaylandState` rather than `CopyAndPaste` because
-        // the underlying source is global to the connection — a writer failure
-        // attributed to the wrong (per-window) slot would be silently lost on
-        // the next paste in a different window and spuriously replayed on a
-        // window that never initiated the copy.
+        // Snapshot the per-kind error slot so we can hand it to the writer
+        // thread without holding a wayland_state borrow later.
         let error_slot = {
             let ws = conn.wayland_state.try_borrow().map_err(|e| {
                 anyhow!("internal error: clipboard read re-entered wayland_state: {}", e)
@@ -70,10 +63,7 @@ impl CopyAndPaste {
             }
         };
 
-        // Surface any failure from a prior background writer thread for the
-        // *same* clipboard kind so the user learns about it instead of silently
-        // receiving truncated/empty data. Keyed per-kind so a primary-selection
-        // failure does not poison the next regular clipboard paste.
+        // Surface any failure from a prior background writer for this kind.
         if let Some(err) = lock_last_error(&error_slot).take() {
             bail!(
                 "a previous copy operation's background writer failed; \
@@ -83,23 +73,16 @@ impl CopyAndPaste {
         }
 
         if let Clipboard::PrimarySelection = clipboard {
-            // Read both the compositor offer and the cached same-client source under
-            // a single borrow, then drop it before any Wayland I/O. Holding
-            // `wayland_state.borrow()` across any code path that may re-enter
-            // `WaylandState` (SCTK callbacks, event dispatch, future internal changes
-            // in `offer.receive()`) would panic with `BorrowMutError`. Scoping the
-            // borrow here keeps the invariant local and obvious.
+            // Resolve the source under a single borrow, then drop it before any
+            // Wayland I/O — holding the borrow across `offer.receive()` could
+            // re-enter `WaylandState` and panic with `BorrowMutError`.
             enum Primary {
                 Offer(toolkit::primary_selection::offer::PrimarySelectionOffer),
                 Cached(String),
             }
             let source = {
-                // `try_borrow` turns a re-entrant access (which would otherwise
-                // panic with `BorrowError` deep in the stack) into a localized
-                // error that points at the offending call site. This should
-                // not happen today but guards against a future regression
-                // where `get_clipboard_data` is called from a callback that
-                // already holds the borrow.
+                // try_borrow rather than borrow: turn a re-entrant access into
+                // a localized error instead of a deep BorrowError panic.
                 let ws = conn.wayland_state.try_borrow().map_err(|e| {
                     anyhow!(
                         "internal error: primary selection read re-entered wayland_state: {}",
@@ -132,26 +115,15 @@ impl CopyAndPaste {
             };
         }
 
-        // Regular clipboard: use the cached selection offer stored when the compositor
-        // last signalled a selection event via DataDeviceHandler::selection.
-        //
-        // On this happy path we do not hold any `wayland_state` borrow across
-        // `offer.receive()`, so SCTK re-entrancy cannot trigger a
-        // `BorrowMutError`. (The same-client fallback below does take a
-        // short-lived `try_borrow` but drops it before any I/O.) The outer
-        // `CopyAndPaste` mutex is held for the duration of this call, but
-        // `offer.receive()` only performs Wayland I/O and does not re-enter
-        // `CopyAndPaste`, so no deadlock is possible.
+        // Regular clipboard: use the cached SelectionOffer stored when the
+        // compositor last signalled a selection event via DataDeviceHandler.
         if let Some(offer) = self.data_offer.as_ref() {
             return Ok(offer.receive(TEXT_MIME_TYPE.to_string())?);
         }
 
-        // Same-client fallback: when WezTerm owns the clipboard and another WezTerm
-        // window is focused, the compositor sends wl_data_device.selection with a null
-        // offer, because clients are expected to serve their own clipboard data. In
-        // that case `data_offer` is None (DataDeviceHandler::selection cleared it on
-        // the null offer), and we serve the cached clipboard text through a local
-        // pipe so the existing ReadPipe-based paste path is unchanged.
+        // Same-client fallback: see the primary-selection branch above. The
+        // null-offer case leaves `data_offer` cleared (by DataDeviceHandler);
+        // serve the cached text through a local pipe.
         let data = conn
             .wayland_state
             .try_borrow()
@@ -173,17 +145,6 @@ impl CopyAndPaste {
     }
 
     pub(super) fn set_clipboard_data(&mut self, clipboard: Clipboard, data: String) {
-        // A fresh copy invalidates any cached external `data_offer` — pasting
-        // right after this call must read the just-copied text, not whatever
-        // external app owned the selection before. Without this clear, there
-        // is a race window until the compositor sends the new selection event
-        // where a same-window paste would read from the stale external offer.
-        //
-        // Clearing `data_offer` happens before we touch `wayland_state` so the
-        // outer `CopyAndPaste` mutex — already held by the caller — cannot
-        // interact with the re-entrancy check below.
-        self.data_offer = None;
-
         let conn = crate::Connection::get().unwrap().wayland();
         let qh = conn.event_queue.borrow().handle();
         // Match the defensive `try_borrow` pattern used in `get_clipboard_data`:
@@ -201,7 +162,16 @@ impl CopyAndPaste {
                 return;
             }
         };
+
         let last_serial = *wayland_state.last_serial.borrow();
+
+        // Decide up front whether this copy will land on the primary-selection
+        // source or the regular clipboard source. We need this both to reset
+        // the correct error slot and to pick the Wayland source below; a
+        // `PrimarySelection` request with no compositor-side primary device
+        // falls through to the regular clipboard path.
+        let use_primary_selection = matches!(clipboard, Clipboard::PrimarySelection)
+            && wayland_state.primary_selection_device.is_some();
 
         // Replacing the payload invalidates any pending failure that was
         // recorded against the *previous* payload — surfacing it on the next
@@ -214,55 +184,67 @@ impl CopyAndPaste {
         // its failure into the new payload's slot. The stale writer ends up
         // writing into an Arc nobody will ever read; `get_clipboard_data`
         // reads whichever Arc is currently installed on `WaylandState`.
-        match clipboard {
-            Clipboard::PrimarySelection => {
-                wayland_state.last_primary_error = Arc::new(Mutex::new(None));
-            }
-            _ => {
-                wayland_state.last_clipboard_error = Arc::new(Mutex::new(None));
-            }
+        //
+        // The reset *must* match the source kind we actually install below,
+        // not the requested `clipboard` kind: when `PrimarySelection` is
+        // requested but the compositor offers no primary device, the code
+        // falls through to a regular `copy_paste_source` and would otherwise
+        // leave `last_clipboard_error` stale while clearing the (unused)
+        // primary slot.
+        if use_primary_selection {
+            wayland_state.last_primary_error = Arc::new(Mutex::new(None));
+        } else {
+            wayland_state.last_clipboard_error = Arc::new(Mutex::new(None));
         }
 
-        let primary_selection = if let Clipboard::PrimarySelection = clipboard {
-            wayland_state.primary_selection_device.as_ref()
+        if use_primary_selection {
+            // `primary_selection_device` and `primary_selection_manager`
+            // are populated together when the compositor advertises
+            // primary-selection support, so reaching here with a device
+            // but no manager would be a bug. Handle it gracefully anyway
+            // rather than panicking in a GUI thread.
+            let Some(manager) = wayland_state.primary_selection_manager.as_ref() else {
+                log::error!(
+                    "set_clipboard_data: primary_selection_device present but \
+                     primary_selection_manager is None — dropping copy"
+                );
+                return;
+            };
+            let source = manager.create_selection_source(&qh, [TEXT_MIME_TYPE]);
+            let primary_selection = wayland_state
+                .primary_selection_device
+                .as_ref()
+                .expect("checked via use_primary_selection above");
+            source.set_selection(primary_selection, last_serial);
+            wayland_state
+                .primary_selection_source
+                .replace((source, data));
         } else {
-            None
-        };
-
-        match primary_selection {
-            Some(primary_selection) => {
-                // `primary_selection_device` and `primary_selection_manager`
-                // are populated together when the compositor advertises
-                // primary-selection support, so reaching here with a device
-                // but no manager would be a bug. Handle it gracefully anyway
-                // rather than panicking in a GUI thread.
-                let Some(manager) = wayland_state.primary_selection_manager.as_ref() else {
-                    log::error!(
-                        "set_clipboard_data: primary_selection_device present but \
-                         primary_selection_manager is None — dropping copy"
-                    );
-                    return;
-                };
-                let source = manager.create_selection_source(&qh, [TEXT_MIME_TYPE]);
-                source.set_selection(&primary_selection, last_serial);
-                wayland_state
-                    .primary_selection_source
-                    .replace((source, data));
+            if let Clipboard::PrimarySelection = clipboard {
+                log::warn!(
+                    "primary selection requested but compositor offers no \
+                     primary selection device; falling back to regular clipboard"
+                );
             }
-            None => {
-                if let Clipboard::PrimarySelection = clipboard {
-                    log::warn!(
-                        "primary selection requested but compositor offers no \
-                         primary selection device; falling back to regular clipboard"
-                    );
-                }
-                let data_device = &wayland_state.data_device;
-                let source = wayland_state
-                    .data_device_manager_state
-                    .create_copy_paste_source(&qh, vec![TEXT_MIME_TYPE]);
-                source.set_selection(data_device.as_ref().unwrap(), last_serial);
-                wayland_state.copy_paste_source.replace((source, data));
-            }
+            // We are about to replace the regular-clipboard source. Invalidate
+            // any cached external `data_offer` so a same-window paste right
+            // after this call reads the just-copied text rather than the
+            // pre-existing external offer during the race window before the
+            // compositor delivers the new selection event.
+            //
+            // This must NOT run on the primary-selection branch above: a
+            // primary-selection copy does not change ownership of the regular
+            // clipboard, so clearing `data_offer` there would drop a still-
+            // valid external offer (e.g. text Ctrl+C-ed from another app) and
+            // break Ctrl+V until keyboard focus left and re-entered the
+            // window.
+            self.data_offer = None;
+            let source = wayland_state
+                .data_device_manager_state
+                .create_copy_paste_source(&qh, vec![TEXT_MIME_TYPE]);
+            let data_device = wayland_state.data_device.as_ref().unwrap();
+            source.set_selection(data_device, last_serial);
+            wayland_state.copy_paste_source.replace((source, data));
         }
     }
 
@@ -299,10 +281,7 @@ struct ActiveWriterGuard;
 impl ActiveWriterGuard {
     fn acquire() -> Result<Self, usize> {
         // CAS loop rather than fetch_add+conditional_sub so we never
-        // transiently exceed the cap, which a concurrent observer could
-        // spuriously refuse on. (Note: this does not retry when the cap is
-        // actually full — a writer about to `Drop` and free a slot can still
-        // cause a legitimate refusal here.)
+        // transiently exceed the cap.
         let mut active = ACTIVE_WRITERS.load(Ordering::Acquire);
         loop {
             if active >= MAX_CONCURRENT_WRITERS {
@@ -397,11 +376,8 @@ fn record_writer_error(last_error: &Option<LastWriterError>, label: &'static str
 /// pass `None`; those failures are log-only because `send_request` has no
 /// per-window slot to surface the error through.
 ///
-/// TODO: route compositor-driven failures (external apps reading our
-/// clipboard, e.g. Firefox) through a user-visible channel such as a toast,
-/// instead of only the log. Today a hit on `MAX_CONCURRENT_WRITERS` or a
-/// write failure means the external reader gets a truncated/empty paste
-/// and the WezTerm user has no indication anything went wrong.
+/// TODO: route compositor-driven failures (external readers) through a
+/// user-visible channel such as a toast — currently log-only.
 pub(super) fn spawn_clipboard_writer(
     label: &'static str,
     pipe: WritePipe,
@@ -473,8 +449,7 @@ fn serve_same_client(
     data: String,
     last_error: LastWriterError,
 ) -> anyhow::Result<ReadPipe> {
-    // nix's pipe2 returns (OwnedFd, OwnedFd); SCTK's `From<OwnedFd>` for
-    // ReadPipe/WritePipe consumes the fd so there is no double-close risk.
+    // pipe2 yields OwnedFds; SCTK's From<OwnedFd> consumes them — no double-close.
     let (read_fd, write_fd) = nix::unistd::pipe2(OFlag::O_CLOEXEC)
         .map_err(|e| anyhow!("failed to create pipe: {}", e))?;
     let write_pipe = WritePipe::from(write_fd);
@@ -536,11 +511,7 @@ fn write_pipe_with_timeout(mut file: WritePipe, data: &[u8]) -> anyhow::Result<(
             } else if pfd.revents & (libc::POLLERR | libc::POLLHUP) != 0 {
                 bail!("clipboard reader closed the pipe before all data was written");
             } else if pfd.revents & libc::POLLNVAL != 0 {
-                // POLLNVAL means the fd is not open / not valid. This should
-                // never happen because we own the WritePipe for the duration
-                // of this function; if it does, it indicates an fd-lifetime
-                // bug we want to be loud about rather than hide behind the
-                // generic "unexpected revents" message.
+                // We own the WritePipe here, so POLLNVAL means an fd-lifetime bug.
                 bail!(
                     "clipboard pipe fd became invalid mid-write (POLLNVAL); \
                      likely an fd-ownership bug"
