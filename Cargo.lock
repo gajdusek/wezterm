@@ -7398,6 +7398,7 @@ dependencies = [
  "log",
  "metrics",
  "mio 0.8.11",
+ "nix",
  "objc",
  "objc2-core-graphics",
  "plist",

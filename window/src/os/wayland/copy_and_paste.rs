@@ -1,5 +1,6 @@
 use anyhow::{anyhow, bail};
 use smithay_client_toolkit as toolkit;
+use nix::fcntl::OFlag;
 use std::io::Write;
 use std::os::fd::AsRawFd;
 use std::sync::{Arc, Mutex};
@@ -35,34 +36,74 @@ impl CopyAndPaste {
 
     pub(super) fn get_clipboard_data(&mut self, clipboard: Clipboard) -> anyhow::Result<ReadPipe> {
         let conn = crate::Connection::get().unwrap().wayland();
-        let wayland_state = conn.wayland_state.borrow();
-        let primary_selection = if let Clipboard::PrimarySelection = clipboard {
-            wayland_state.primary_selection_device.as_ref()
-        } else {
-            None
-        };
 
-        match primary_selection {
-            Some(primary_selection) => {
-                let offer = primary_selection
-                    .data()
-                    .selection_offer()
-                    .ok_or_else(|| anyhow!("no primary selection offer"))?;
-                let pipe = offer.receive(TEXT_MIME_TYPE.to_string())?;
-                Ok(pipe)
-            }
-            None => {
-                let offer = self
-                    .data_offer
-                    .as_ref()
-                    .ok_or_else(|| anyhow!("no data offer"))?;
-                let pipe = offer.receive(TEXT_MIME_TYPE.to_string())?;
-                Ok(pipe)
-            }
+        if let Clipboard::PrimarySelection = clipboard {
+            let wayland_state = conn.wayland_state.borrow();
+            let offer = wayland_state
+                .primary_selection_device
+                .as_ref()
+                .ok_or_else(|| anyhow!("no primary selection device"))?
+                .data()
+                .selection_offer()
+                .ok_or_else(|| anyhow!("no primary selection offer"))?;
+            return Ok(offer.receive(TEXT_MIME_TYPE.to_string())?);
         }
+
+        // Regular clipboard: use the cached selection offer stored when the compositor
+        // last signalled a selection event via DataDeviceHandler::selection.
+        if let Some(offer) = self.data_offer.as_ref() {
+            return Ok(offer.receive(TEXT_MIME_TYPE.to_string())?);
+        }
+
+        // Same-client fallback: when WezTerm owns the clipboard and another WezTerm
+        // window is focused, the compositor sends wl_data_device.selection with a null
+        // offer, because clients are expected to serve their own clipboard data. Under
+        // normal focus conditions DataDeviceHandler::selection will have called
+        // clear_selection() on this CopyAndPaste, so data_offer is None and control
+        // reaches here. Serve the cached clipboard text through a local pipe so the
+        // existing ReadPipe-based paste path is unchanged.
+        let data = conn
+            .wayland_state
+            .borrow()
+            .copy_paste_source
+            .as_ref()
+            .map(|(_, text)| text.clone());
+
+        if let Some(data) = data {
+            let (read_fd, write_fd) = nix::unistd::pipe2(OFlag::O_CLOEXEC)
+                .map_err(|e| anyhow!("failed to create pipe: {}", e))?;
+            let write_pipe = WritePipe::from(write_fd);
+            let read_pipe = ReadPipe::from(read_fd);
+            std::thread::Builder::new()
+                .name("wezterm-clipboard-write".to_string())
+                .spawn(move || {
+                    log::debug!("same-client clipboard write: {} bytes", data.len());
+                    if let Err(e) =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            write_selection_to_pipe(write_pipe, &data);
+                        }))
+                    {
+                        log::error!("same-client clipboard write thread panicked: {:?}", e);
+                    }
+                })
+                .map_err(|e| anyhow::anyhow!("failed to spawn clipboard write thread: {}", e))?;
+            return Ok(read_pipe);
+        }
+
+        bail!(
+            "clipboard paste failed: no clipboard data available \
+             (clipboard may be empty or the source application may have exited)"
+        )
     }
 
     pub(super) fn set_clipboard_data(&mut self, clipboard: Clipboard, data: String) {
+        // A fresh copy invalidates any cached external `data_offer` — pasting
+        // right after this call must read the just-copied text, not whatever
+        // external app owned the selection before. Without this clear, there
+        // is a race window until the compositor sends the new selection event
+        // where a same-window paste would read from the stale external offer.
+        self.data_offer = None;
+
         let conn = crate::Connection::get().unwrap().wayland();
         let qh = conn.event_queue.borrow().handle();
         let mut wayland_state = conn.wayland_state.borrow_mut();
@@ -97,6 +138,10 @@ impl CopyAndPaste {
     pub(super) fn confirm_selection(&mut self, offer: SelectionOffer) {
         self.data_offer.replace(offer);
     }
+
+    pub(super) fn clear_selection(&mut self) {
+        self.data_offer = None;
+    }
 }
 
 impl WaylandState {
@@ -110,7 +155,7 @@ impl WaylandState {
 
 pub(super) fn write_selection_to_pipe(fd: WritePipe, text: &str) {
     if let Err(e) = write_pipe_with_timeout(fd, text.as_bytes()) {
-        log::error!("while sending primary selection to pipe: {}", e);
+        log::error!("while sending selection data to pipe: {}", e);
     }
 }
 
@@ -133,18 +178,35 @@ fn write_pipe_with_timeout(mut file: WritePipe, data: &[u8]) -> anyhow::Result<(
     let mut buf = data;
 
     while !buf.is_empty() {
-        if unsafe { libc::poll(&mut pfd, 1, 3000) == 1 } {
-            match file.write(buf) {
-                Ok(size) if size == 0 => {
-                    bail!("zero byte write");
+        // 3 s per-iteration timeout; a single write stall beyond this aborts the transfer
+        let ret = unsafe { libc::poll(&mut pfd, 1, 3000) };
+        if ret > 0 {
+            if pfd.revents & libc::POLLOUT != 0 {
+                match file.write(buf) {
+                    Ok(size) if size == 0 => {
+                        bail!("zero byte write");
+                    }
+                    Ok(size) => {
+                        buf = &buf[size..];
+                    }
+                    Err(e) => bail!("error writing to pipe: {}", e),
                 }
-                Ok(size) => {
-                    buf = &buf[size..];
-                }
-                Err(e) => bail!("error writing to pipe: {}", e),
+            } else if pfd.revents & (libc::POLLERR | libc::POLLHUP) != 0 {
+                bail!("clipboard reader closed the pipe before all data was written");
+            } else {
+                bail!(
+                    "unexpected poll revents {:#x} while writing to clipboard pipe",
+                    pfd.revents
+                );
             }
+        } else if ret == 0 {
+            bail!("timed out waiting for clipboard reader");
         } else {
-            bail!("timed out writing to pipe");
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue; // EINTR — retry
+            }
+            bail!("poll() failed while writing to pipe: {}", err);
         }
     }
 

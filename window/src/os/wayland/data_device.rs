@@ -103,18 +103,46 @@ impl DataDeviceHandler for WaylandState {
     ) {
         let offer = match self.data_device {
             Some(ref dv) if dv.inner() == data_device => dv.data().selection_offer(),
-            _ => {
-                return;
-            }
+            _ => return,
         };
-        if let Some(offer) = offer {
-            if !offer.with_mime_types(|mime_types| mime_types.iter().any(|s| s == TEXT_MIME_TYPE)) {
-                return;
-            }
-
-            if let Some(copy_and_paste) = self.resolve_copy_and_paste() {
-                copy_and_paste.lock().unwrap().confirm_selection(offer);
-            }
+        let Some(copy_and_paste) = self.resolve_copy_and_paste() else {
+            // No active surface to attribute this selection to (e.g. the
+            // focused window was just destroyed). Log and drop: silently
+            // dropping would leave stale `data_offer`/cache state on the
+            // next resolved CopyAndPaste, producing wrong content on paste.
+            log::debug!(
+                "selection: no active CopyAndPaste to resolve; selection event dropped"
+            );
+            return;
+        };
+        // Recover from a poisoned mutex rather than panicking the Wayland event
+        // loop (which would kill the window). A prior panic inside the lock is
+        // logged and we proceed with the inner guard.
+        let mut cap = copy_and_paste.lock().unwrap_or_else(|poisoned| {
+            log::error!(
+                "copy_and_paste mutex was poisoned; recovering in DataDeviceHandler::selection"
+            );
+            poisoned.into_inner()
+        });
+        let Some(offer) = offer else {
+            // Compositor sent a null offer: either WezTerm now owns the clipboard
+            // (same-client transfer) or the clipboard has been explicitly cleared
+            // (e.g. source application exited or selection was revoked by the
+            // compositor). Clear any stale data_offer so get_clipboard_data falls
+            // through to the copy_paste_source path, which will bail if no source
+            // is held.
+            log::debug!("selection: null offer received, clearing stale data_offer");
+            cap.clear_selection();
+            return;
+        };
+        if offer.with_mime_types(|mime_types| mime_types.iter().any(|s| s == TEXT_MIME_TYPE)) {
+            cap.confirm_selection(offer);
+        } else {
+            // Non-text offer: clear any previously stored data_offer so a later
+            // get_clipboard_data does not call receive(TEXT_MIME_TYPE) on a
+            // stale text offer from an earlier selection.
+            log::debug!("selection: offer has no text mime, clearing stale data_offer");
+            cap.clear_selection();
         }
     }
 
@@ -140,7 +168,6 @@ impl DataDeviceHandler for WaylandState {
                 }
             });
         }
-        // if let Some(SurfaceAndOffer { offer, .. }) = pstate.drag_and_drop.offer.take() {
     }
 }
 
@@ -165,7 +192,9 @@ impl DataOfferHandler for WaylandState {
     }
 }
 
-// We seem to ignore all events other than sending_request and cancelled
+// Only send_request and cancelled require handling; DnD source events are
+// intentionally ignored because WezTerm currently does not act as a
+// drag-and-drop source.
 impl DataSourceHandler for WaylandState {
     fn accept_mime(
         &mut self,
