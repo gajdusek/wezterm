@@ -38,15 +38,31 @@ impl CopyAndPaste {
         let conn = crate::Connection::get().unwrap().wayland();
 
         if let Clipboard::PrimarySelection = clipboard {
-            let wayland_state = conn.wayland_state.borrow();
-            let offer = wayland_state
-                .primary_selection_device
+            // Try the compositor-provided offer first.
+            {
+                let wayland_state = conn.wayland_state.borrow();
+                let device = wayland_state
+                    .primary_selection_device
+                    .as_ref()
+                    .ok_or_else(|| anyhow!("no primary selection device"))?;
+                if let Some(offer) = device.data().selection_offer() {
+                    return Ok(offer.receive(TEXT_MIME_TYPE.to_string())?);
+                }
+            }
+            // Same-client fallback: mirror the regular clipboard path below. When
+            // WezTerm owns the primary selection and another WezTerm window pastes,
+            // SCTK's primary_selection_device.selection_offer() returns None (the
+            // compositor sent a null offer), and we serve the cached text directly.
+            let data = conn
+                .wayland_state
+                .borrow()
+                .primary_selection_source
                 .as_ref()
-                .ok_or_else(|| anyhow!("no primary selection device"))?
-                .data()
-                .selection_offer()
-                .ok_or_else(|| anyhow!("no primary selection offer"))?;
-            return Ok(offer.receive(TEXT_MIME_TYPE.to_string())?);
+                .map(|(_, text)| text.clone());
+            if let Some(data) = data {
+                return serve_same_client("primary selection", data);
+            }
+            bail!("no primary selection offer");
         }
 
         // Regular clipboard: use the cached selection offer stored when the compositor
@@ -241,7 +257,9 @@ impl PrimarySelectionDeviceHandler for WaylandState {
         _qh: &wayland_client::QueueHandle<Self>,
         _primary_selection_device: &ZwpPrimarySelectionDeviceV1,
     ) {
-        // TODO: do we need to do anything here?
+        // SCTK tracks the current primary-selection offer on the device itself;
+        // get_clipboard_data reads it directly and falls back to the cached
+        // primary_selection_source on a null offer. No per-event work needed here.
     }
 }
 
