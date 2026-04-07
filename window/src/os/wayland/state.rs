@@ -36,6 +36,7 @@ use wayland_protocols_plasma::blur::client::org_kde_kwin_blur_manager::OrgKdeKwi
 
 use crate::x11::KeyboardWithFallback;
 
+use super::copy_and_paste::LastWriterError;
 use super::inputhandler::{TextInputData, TextInputState};
 use super::pointer::{PendingMouse, PointerUserData};
 use super::{OutputManagerData, OutputManagerState, SurfaceUserData, WaylandWindowInner};
@@ -70,6 +71,13 @@ pub(super) struct WaylandState {
     pub(super) primary_selection_manager: Option<PrimarySelectionManagerState>,
     pub(super) primary_selection_device: Option<PrimarySelectionDevice>,
     pub(super) primary_selection_source: Option<(PrimarySelectionSource, String)>,
+    /// Shared slots for writer-thread failures. Keyed per clipboard kind and
+    /// stored on `WaylandState` (not `CopyAndPaste`) because the underlying
+    /// `copy_paste_source` / `primary_selection_source` are themselves global:
+    /// a writer failure is a property of the clipboard, not of whichever
+    /// window happens to be focused at paste time.
+    pub(super) last_clipboard_error: LastWriterError,
+    pub(super) last_primary_error: LastWriterError,
     pub(super) shm: Shm,
     pub(super) mem_pool: RefCell<SlotPool>,
     pub(super) kde_blur_manager: Option<OrgKdeKwinBlurManager>,
@@ -114,6 +122,8 @@ impl WaylandState {
             primary_selection_manager: PrimarySelectionManagerState::bind(globals, qh).ok(),
             primary_selection_device: None,
             primary_selection_source: None,
+            last_clipboard_error: Default::default(),
+            last_primary_error: Default::default(),
             shm,
             mem_pool: RefCell::new(mem_pool),
             kde_blur_manager: blur_manager,

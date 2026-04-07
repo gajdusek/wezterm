@@ -110,8 +110,9 @@ impl DataDeviceHandler for WaylandState {
             // focused window was just destroyed). Log and drop: silently
             // dropping would leave stale `data_offer`/cache state on the
             // next resolved CopyAndPaste, producing wrong content on paste.
-            log::debug!(
-                "selection: no active CopyAndPaste to resolve; selection event dropped"
+            log::warn!(
+                "selection: no active CopyAndPaste to resolve; selection event dropped \
+                 (next paste in a freshly focused window may see stale data)"
             );
             return;
         };
@@ -141,7 +142,10 @@ impl DataDeviceHandler for WaylandState {
             // Non-text offer: clear any previously stored data_offer so a later
             // get_clipboard_data does not call receive(TEXT_MIME_TYPE) on a
             // stale text offer from an earlier selection.
-            log::debug!("selection: offer has no text mime, clearing stale data_offer");
+            log::warn!(
+                "selection: offer has no text mime type, clearing stale data_offer \
+                 (paste from this selection will fail until a new text selection arrives)"
+            );
             cap.clear_selection();
         }
     }
@@ -214,18 +218,33 @@ impl DataSourceHandler for WaylandState {
         fd: WritePipe,
     ) {
         if mime != TEXT_MIME_TYPE {
+            log::debug!(
+                "clipboard send_request: ignoring unsupported mime {:?}",
+                mime
+            );
             return;
         }
 
-        if let Some((cp_source, data)) = &self.copy_paste_source {
-            if cp_source.inner() != source {
-                return;
+        match &self.copy_paste_source {
+            Some((cp_source, data)) if cp_source.inner() == source => {
+                if let Err(e) = spawn_clipboard_writer("clipboard", fd, data.to_owned(), None) {
+                    log::error!("clipboard send_request: {}", e);
+                }
             }
-            if let Err(e) = spawn_clipboard_writer("clipboard", fd, data.clone()) {
-                log::error!(
-                    "failed to spawn clipboard write thread: {} \
-                     — paste will receive empty/partial data",
-                    e
+            Some(_) => {
+                // Stale source: dropping the WritePipe signals EOF to the
+                // reader, which otherwise manifests as a mysterious empty
+                // paste. Log so a source-lifecycle bug is diagnosable.
+                log::warn!(
+                    "clipboard send_request: stale source — \
+                     current copy_paste_source does not match the requested one; \
+                     reader will see empty data"
+                );
+            }
+            None => {
+                log::warn!(
+                    "clipboard send_request: no copy_paste_source cached; \
+                     reader will see empty data"
                 );
             }
         }
